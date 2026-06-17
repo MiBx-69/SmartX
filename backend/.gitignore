@@ -1,0 +1,10 @@
+node_modules/
+dist/
+!.env.example
+!.env.production.example
+*.log
+logs/
+coverage/
+.DS_Store
+prisma/*.db
+prisma/*.db-journal

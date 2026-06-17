@@ -1,0 +1,494 @@
+// ============================================================
+// Smart Exchange - Prisma Schema (PostgreSQL)
+// Money is stored as Decimal(18,2) BDT. Never use Float for money.
+// All ids are UUID. Soft-delete via status enums where relevant.
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------- RBAC ----------------
+
+enum RoleName {
+  USER
+  MODERATOR
+  ADMIN
+  SUPER_ADMIN
+}
+
+model Role {
+  id          String           @id @default(uuid())
+  name        RoleName         @unique
+  description String?
+  permissions RolePermission[]
+  users       User[]
+  createdAt   DateTime         @default(now())
+}
+
+model Permission {
+  id          String           @id @default(uuid())
+  // e.g. "user.ban", "balance.adjust", "plan.create", "tx.approve"
+  key         String           @unique
+  description String?
+  roles       RolePermission[]
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@index([permissionId])
+}
+
+// ---------------- Users ----------------
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  SUSPENDED
+  BANNED
+}
+
+model User {
+  id           String     @id @default(uuid())
+  phone        String     @unique // E.164, e.g. +8801712345678
+  passwordHash String
+  displayName  String?
+  referralCode String     @unique
+  status       UserStatus @default(ACTIVE)
+  kycVerified  Boolean    @default(false)
+  // Compliance: timestamp the user accepted Terms + Risk Disclosure at signup
+  acceptedTermsAt DateTime?
+
+  // Account is "active" once the user makes their first investment; null = inactive.
+  activatedAt DateTime?
+  // Lucky-spin credits earned from successful (active) referrals.
+  spinCredits Int @default(0)
+  // Cooldown anchor: withdrawal account info can change once per 3 days.
+  withdrawalInfoUpdatedAt DateTime?
+  // Separate password required to save payout accounts and to withdraw.
+  withdrawalPasswordHash  String?
+  // Set/changed timestamp; withdrawals are frozen for 24h after this moment.
+  withdrawalPasswordSetAt DateTime?
+  // Admin-reset flag: user must change their password on the next login.
+  mustChangePassword Boolean @default(false)
+
+  roleId String
+  role   Role   @relation(fields: [roleId], references: [id])
+
+  // Self-referential referral relationship
+  referredById String?
+  referredBy   User?   @relation("Referrals", fields: [referredById], references: [id])
+  referrals    User[]  @relation("Referrals")
+
+  // Denormalized aggregates (kept in sync inside transactions for fast reads)
+  balance        Decimal @default(0) @db.Decimal(18, 2)
+  totalInvested  Decimal @default(0) @db.Decimal(18, 2)
+  totalEarned    Decimal @default(0) @db.Decimal(18, 2)
+  totalWithdrawn Decimal @default(0) @db.Decimal(18, 2)
+  totalDeposited Decimal @default(0) @db.Decimal(18, 2)
+
+  lastLoginAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  // Relations
+  refreshTokens     RefreshToken[]
+  investments       UserInvestment[]
+  transactions      Transaction[]      @relation("UserTransactions")
+  approvedTxs       Transaction[]      @relation("ApprovedBy")
+  referralEarnings  ReferralEarning[]  @relation("Earner")
+  generatedEarnings ReferralEarning[]  @relation("Source")
+  notifications     NotificationRecipient[]
+  auditLogs         AuditLog[]
+  ledgerEntries     LedgerEntry[]
+  withdrawalAccounts WithdrawalAccount[]
+  spinResults       SpinResult[]
+
+  @@index([referredById])
+  @@index([status])
+  @@index([roleId])
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // SHA-256 hash of the token; raw token never stored
+  tokenHash String   @unique
+  // For rotation/family detection
+  family    String
+  revoked   Boolean  @default(false)
+  expiresAt DateTime
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ---------------- Investment plans ----------------
+
+enum ExpiryUnit {
+  DAYS
+  MONTHS
+  YEARS
+}
+
+model InvestmentPlan {
+  id                 String     @id @default(uuid())
+  name               String
+  price              Decimal    @db.Decimal(18, 2)
+  dailyProfit        Decimal    @db.Decimal(18, 2) // flat daily profit amount (e.g. 50.00)
+  expiryUnit         ExpiryUnit
+  expiryValue        Int // duration in expiryUnit
+  durationDays       Int // normalized duration in days (computed on write)
+  description        String?
+  isActive           Boolean    @default(true)
+  position           Int        @default(0) // display order
+  totalPurchaseLimit Int? // max total purchases across all users (null = unlimited)
+  perUserLimit       Int? // max purchases by a single user (null = unlimited)
+  boostCount         Int        @default(0) // fake social-proof purchase count added by boost service
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+
+  investments UserInvestment[]
+
+  @@index([isActive, position])
+}
+
+enum InvestmentStatus {
+  ACTIVE
+  COMPLETED
+  CANCELLED
+}
+
+model UserInvestment {
+  id            String           @id @default(uuid())
+  userId        String
+  user          User             @relation(fields: [userId], references: [id])
+  planId        String
+  plan          InvestmentPlan   @relation(fields: [planId], references: [id])
+  amountInvested Decimal         @db.Decimal(18, 2)
+  dailyProfit    Decimal         @db.Decimal(18, 2) // computed at purchase
+  totalProfit    Decimal         @default(0) @db.Decimal(18, 2)
+  status         InvestmentStatus @default(ACTIVE)
+  activatedAt    DateTime         @default(now())
+  expiresAt      DateTime
+  lastAccruedOn  DateTime? // last date daily profit was credited (idempotency)
+  completedAt    DateTime?
+  createdAt      DateTime         @default(now())
+
+  dailyProfits DailyProfit[]
+
+  @@index([userId])
+  @@index([status])
+  @@index([expiresAt])
+}
+
+enum DailyProfitStatus {
+  PENDING // accrued, awaiting user claim
+  CLAIMED // user claimed within the 24h window → credited to balance
+  EXPIRED // not claimed within 24h → forfeited
+}
+
+model DailyProfit {
+  id               String         @id @default(uuid())
+  userInvestmentId String
+  userInvestment   UserInvestment @relation(fields: [userInvestmentId], references: [id], onDelete: Cascade)
+  amount           Decimal        @db.Decimal(18, 2)
+  forDate          DateTime       @db.Date
+  // Claim workflow: earnings must be claimed within 24h or they expire.
+  status         DailyProfitStatus @default(PENDING)
+  claimExpiresAt DateTime? // deadline to claim (createdAt + 24h)
+  claimedAt      DateTime?
+  createdAt        DateTime       @default(now())
+
+  // One accrual per investment per day (idempotency guard for the cron)
+  @@unique([userInvestmentId, forDate])
+  @@index([forDate])
+  @@index([status])
+}
+
+// ---------------- Referrals & commission ----------------
+
+enum CommissionType {
+  PERCENT
+  FIXED
+}
+
+model ReferralConfig {
+  id                String         @id @default(uuid())
+  level             Int            @unique // 1 = direct referral, 2, 3 (max 3)
+  commissionType    CommissionType @default(PERCENT)
+  commissionPercent Decimal        @db.Decimal(6, 3) // used when type = PERCENT
+  commissionFixed   Decimal?       @db.Decimal(18, 2) // used when type = FIXED
+  isActive          Boolean        @default(true)
+  updatedAt         DateTime       @updatedAt
+}
+
+enum ReferralEarningSource {
+  SIGNUP
+  INVESTMENT
+  DEPOSIT
+}
+
+model ReferralEarning {
+  id           String                @id @default(uuid())
+  earnerId     String // who receives the commission
+  earner       User                  @relation("Earner", fields: [earnerId], references: [id])
+  sourceUserId String // the downline user whose action triggered it
+  sourceUser   User                  @relation("Source", fields: [sourceUserId], references: [id])
+  level        Int
+  percent      Decimal               @db.Decimal(6, 3)
+  amount       Decimal               @db.Decimal(18, 2)
+  source       ReferralEarningSource
+  refInvestmentId String?            // link to the investment that generated it
+  createdAt    DateTime              @default(now())
+
+  @@index([earnerId])
+  @@index([sourceUserId])
+}
+
+// ---------------- Transactions & ledger ----------------
+
+enum TransactionType {
+  DEPOSIT
+  WITHDRAWAL
+  INVESTMENT_PURCHASE
+  DAILY_PROFIT
+  REFERRAL_COMMISSION
+  ADMIN_CREDIT
+  ADMIN_DEBIT
+  LUCKY_SPIN
+}
+
+enum TransactionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  COMPLETED
+  FAILED
+}
+
+enum PaymentChannel {
+  BKASH
+  NAGAD
+  CRYPTO
+  BINANCE
+  INTERNAL // system-generated (profit, commission, admin adjust)
+}
+
+model Transaction {
+  id            String            @id @default(uuid())
+  userId        String
+  user          User              @relation("UserTransactions", fields: [userId], references: [id])
+  type          TransactionType
+  status        TransactionStatus @default(PENDING)
+  channel       PaymentChannel    @default(INTERNAL)
+  amount        Decimal           @db.Decimal(18, 2)
+
+  // User-supplied sender/recipient account & provider txn reference
+  accountNumber String?
+  referenceId   String?
+  // Withdrawal fee breakdown (handling fee deducted; net = amount - fee).
+  feeAmount     Decimal? @db.Decimal(18, 2)
+  netAmount     Decimal? @db.Decimal(18, 2)
+  // Which admin payment method was assigned (for deposits, rotation)
+  paymentMethodId String?
+  paymentMethod   PaymentMethod? @relation(fields: [paymentMethodId], references: [id])
+
+  adminNotes    String?
+  approvedById  String?
+  approvedBy    User?     @relation("ApprovedBy", fields: [approvedById], references: [id])
+  approvedAt    DateTime?
+
+  // Telegram approval workflow
+  telegramMessageId String?
+  telegramSentAt    DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  ledgerEntries LedgerEntry[]
+
+  @@index([userId])
+  @@index([status])
+  @@index([type])
+  @@index([createdAt])
+  // Fast lookup for transaction-ID reuse checks (anti-fraud) on deposits.
+  @@index([channel, referenceId])
+}
+
+// Immutable double-entry style ledger: every balance change is recorded here.
+// balanceAfter snapshots the user's balance for auditability.
+model LedgerEntry {
+  id            String          @id @default(uuid())
+  userId        String
+  user          User            @relation(fields: [userId], references: [id])
+  transactionId String?
+  transaction   Transaction?    @relation(fields: [transactionId], references: [id])
+  type          TransactionType
+  // Signed amount: positive = credit, negative = debit
+  amount        Decimal         @db.Decimal(18, 2)
+  balanceAfter  Decimal         @db.Decimal(18, 2)
+  memo          String?
+  createdAt     DateTime        @default(now())
+
+  @@index([userId, createdAt])
+  @@index([transactionId])
+}
+
+// ---------------- Payment methods (admin-configured) ----------------
+
+model PaymentMethod {
+  id            String         @id @default(uuid())
+  channel       PaymentChannel
+  label         String? // e.g. "Personal", "Agent"
+  // For bkash/nagad: phone number. For crypto: wallet address. For binance: pay id.
+  accountValue  String
+  instructions  String? // markdown shown to user at deposit time
+  isActive      Boolean        @default(true)
+  rotationOrder Int            @default(0)
+  // Round-robin assignment bookkeeping
+  lastAssignedAt DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  transactions Transaction[]
+
+  @@index([channel, isActive])
+}
+
+// ---------------- System settings (key/value) ----------------
+
+model SystemSetting {
+  key       String   @id // e.g. "min_deposit", "max_withdrawal"
+  value     String // stringified; typed via Zod at read time
+  group     String   @default("general")
+  updatedAt DateTime @updatedAt
+}
+
+// ---------------- Notifications ----------------
+
+enum NotificationType {
+  INFO
+  SUCCESS
+  WARNING
+  DANGER
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  title     String
+  body      String
+  type      NotificationType @default(INFO)
+  // Popup priority: higher number = shown first in login popup
+  priority  Int              @default(0)
+  // Optional banner image URL
+  imageUrl  String?
+  // Auto-expires: popup skips notifications past this date
+  expiresAt DateTime?
+  // Pinned notifications float to the top of the notification list
+  pinned    Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  recipients NotificationRecipient[]
+
+  @@index([createdAt])
+  @@index([priority])
+}
+
+model NotificationRecipient {
+  id             String       @id @default(uuid())
+  notificationId String
+  notification   Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  readAt         DateTime?
+  createdAt      DateTime     @default(now())
+
+  @@unique([notificationId, userId])
+  @@index([userId, readAt])
+}
+
+// ---------------- Audit log ----------------
+
+// ---------------- Withdrawal accounts ----------------
+
+// A user's saved payout destination per channel. Withdrawals may ONLY go to a
+// saved account (prevents mismatched / multiple-account abuse). Editing is
+// rate-limited to once per 3 days via User.withdrawalInfoUpdatedAt.
+model WithdrawalAccount {
+  id           String         @id @default(uuid())
+  userId       String
+  user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channel      PaymentChannel
+  accountValue String
+  accountName  String?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  @@unique([userId, channel])
+  @@index([userId])
+}
+
+// ---------------- Lucky spin ----------------
+
+// Admin-configured wheel segments. Weight drives probability; amount is the
+// BDT prize credited to balance (0 = "no win" segment).
+model SpinPrize {
+  id        String   @id @default(uuid())
+  label     String
+  amount    Decimal  @db.Decimal(18, 2)
+  weight    Int      @default(1)
+  color     String   @default("#2F5BEA")
+  isActive  Boolean  @default(true)
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  results   SpinResult[]
+
+  @@index([isActive, position])
+}
+
+model SpinResult {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  prizeId   String?
+  prize     SpinPrize? @relation(fields: [prizeId], references: [id])
+  label     String
+  amount    Decimal   @db.Decimal(18, 2)
+  createdAt DateTime  @default(now())
+
+  @@index([userId, createdAt])
+}
+
+model AuditLog {
+  id           String   @id @default(uuid())
+  actorId      String? // null for system actions
+  actor        User?    @relation(fields: [actorId], references: [id])
+  action       String // e.g. "user.ban", "tx.approve"
+  resourceType String?
+  resourceId   String?
+  // before/after JSON snapshot
+  changes      Json?
+  ip           String?
+  userAgent    String?
+  createdAt    DateTime @default(now())
+
+  @@index([actorId])
+  @@index([action])
+  @@index([createdAt])
+}

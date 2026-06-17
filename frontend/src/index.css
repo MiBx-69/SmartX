@@ -1,0 +1,65 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    -webkit-tap-highlight-color: transparent;
+    scroll-behavior: smooth;
+  }
+  body {
+    @apply bg-bg text-ink font-sans antialiased;
+  }
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  .container-app {
+    @apply mx-auto w-full max-w-md px-4 sm:max-w-lg md:max-w-3xl lg:max-w-5xl;
+  }
+  /* Full-width container used inside the sidebar layout on desktop */
+  .app-container {
+    @apply w-full px-4 md:px-6 lg:px-8;
+  }
+  .card {
+    @apply rounded-2xl bg-surface shadow-card border border-line;
+  }
+  .focus-ring {
+    @apply outline-none focus-visible:ring-4 focus-visible:ring-primary/15 focus-visible:border-primary;
+  }
+  /* Frosted glass surface for premium overlays/cards */
+  .glass {
+    @apply border border-white/40 bg-white/70 backdrop-blur-xl;
+  }
+  .glass-dark {
+    @apply border border-white/10 bg-white/10 backdrop-blur-xl;
+  }
+  .gradient-text {
+    @apply bg-grad-royal bg-clip-text text-transparent;
+  }
+  /* Shimmer skeleton */
+  .shimmer {
+    @apply relative overflow-hidden;
+  }
+  .shimmer::after {
+    @apply absolute inset-0 -translate-x-full animate-shimmer;
+    content: '';
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+  }
+}
+
+@layer utilities {
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  /* Safe-area padding for app-like bottom nav on notched phones */
+  .pb-safe {
+    padding-bottom: calc(env(safe-area-inset-bottom) + 0.5rem);
+  }
+}
